@@ -14,12 +14,12 @@ from tests.support import (
     blob_contents,
     cli_ok,
     copy_fixture,
+    corrupt_logical_blob,
     object_store_files,
-    read_file,
+    pack_files,
     run_cli,
     tree_bytes,
     wait_for_file,
-    wait_for_condition,
 )
 
 
@@ -79,9 +79,15 @@ class TestIndexRebuild(Base):
     def test_ref_files_lost_refs_recovered_from_manifest(self):
         source, vs = self._three_versions()
         idx_before = self.list_json()
+        # Remove the secondary reference index of every version; the
+        # manifest (digest-pinned by commit.json) remains authoritative.
         for version in vs:
-            objects = os.path.join(self.repo, "versions", version, "objects")
-            shutil.rmtree(objects)
+            refs = os.path.join(self.repo, "versions", version, "refs.json")
+            if os.path.exists(refs):
+                os.unlink(refs)
+            legacy = os.path.join(self.repo, "versions", version, "objects")
+            if os.path.isdir(legacy):
+                shutil.rmtree(legacy)
         idx_after = self.list_json()
         self.assertEqual([v["id"] for v in idx_after["versions"]], vs)
         self.assertEqual(idx_after["refs"], idx_before["refs"])
@@ -115,13 +121,7 @@ class TestIndexRebuild(Base):
 
 class TestCorruption(Base):
     def _corrupt_blob(self, content_needle: bytes):
-        for path in object_store_files(self.repo):
-            if read_file(path) == content_needle:
-                os.chmod(path, 0o644)
-                with open(path, "wb") as out:
-                    out.write(b"XXXX" + content_needle[4:])
-                return path
-        raise AssertionError("blob not found")
+        return corrupt_logical_blob(self.repo, content_needle)
 
     def test_full_restore_refuses_and_reports_version_and_file(self):
         source = os.path.join(self.tmp, "src")
@@ -170,17 +170,56 @@ class TestCorruption(Base):
     def test_single_file_restore_only_reads_its_own_blob(self):
         """Other blobs may be missing; a single-file restore only reads its own."""
         source = copy_fixture(self.tmp)
+        # A large file stays as its own loose object rather than being packed.
+        big_rel = "solo-large.bin"
+        big_payload = b"loose and alone" * 100_000
+        with open(os.path.join(source, big_rel), "wb") as fh:
+            fh.write(big_payload)
         vid = self.backup(source)
         refs = self.list_json()["refs"][vid]
-        readme_sha = next(sha for sha, paths in refs.items() if "readme.txt" in paths)
+        big_sha = next(sha for sha, paths in refs.items() if big_rel in paths)
         for path in object_store_files(self.repo):
-            if os.path.basename(path) != readme_sha:
+            if os.path.basename(path) != big_sha and not path.endswith(".idx"):
                 os.unlink(path)
+        # The pack carrier and every other blob are gone; the loose target and
+        # its own bytes alone must suffice.
         dest = os.path.join(self.tmp, "one")
-        cli_ok(["restore", "--repo", self.repo, vid, "-f", "readme.txt", "-t", dest])
-        self.assertEqual(
-            tree_bytes(dest)["readme.txt"], tree_bytes(source)["readme.txt"]
-        )
+        cli_ok(["restore", "--repo", self.repo, vid, "-f", big_rel, "-t", dest])
+        self.assertEqual(tree_bytes(dest)[big_rel], big_payload)
+
+    def test_single_file_restore_ignores_damage_in_same_carrier(self):
+        """A corrupt sibling record in the same pack must not block restore."""
+        source = copy_fixture(self.tmp)
+        vid = self.backup(source)
+        # Damage readme.txt's record while notes.txt shares the same carrier.
+        self._corrupt_blob(tree_bytes(source)["readme.txt"])
+        dest = os.path.join(self.tmp, "single")
+        cli_ok(["restore", "--repo", self.repo, vid, "-f", "notes.txt", "-t", dest])
+        self.assertEqual(tree_bytes(dest)["notes.txt"], b"see readme.txt\n")
+        # restoring the damaged record itself fails and keeps the target
+        target = os.path.join(self.tmp, "bad", "readme.txt")
+        cp = run_cli(["restore", "--repo", self.repo, vid, "-f", "readme.txt", "--to", target])
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertFalse(os.path.exists(target), "destination must stay untouched")
+        err = cp.stderr.decode()
+        self.assertIn(vid, err)
+        self.assertIn("readme.txt", err)
+
+    def test_corrupt_single_file_reports_all_affected_versions_and_paths(self):
+        """The error names every version/path sharing the damaged content."""
+        source = copy_fixture(self.tmp)
+        v1 = self.backup(source, "one")
+        v2 = self.backup(source, "two")  # same content, shared pack record
+        readme = tree_bytes(source)["readme.txt"]
+        self._corrupt_blob(readme)
+        target = os.path.join(self.tmp, "out", "readme.txt")
+        cp = run_cli(["restore", "--repo", self.repo, v2, "-f", "readme.txt", "--to", target])
+        self.assertNotEqual(cp.returncode, 0)
+        err = cp.stderr.decode()
+        self.assertIn(v1, err)
+        self.assertIn(v2, err)
+        self.assertIn("readme.txt", err)
+        self.assertFalse(os.path.exists(target))
 
 
 class TestCrashSafety(Base):
@@ -319,12 +358,15 @@ class TestCrashSafety(Base):
         proc.kill()
         proc.communicate(timeout=30)  # reap and close pipes
         self.assertEqual(self.list_json()["versions"], [])
-        # staged blobs of the dead backup are collectable immediately
+        # Content is only published inside the locked commit section, which was
+        # never reached: the global store stays empty and the dead staging area
+        # is swept by gc.
         stats = json.loads(
             cli_ok(["gc", "--repo", self.repo, "--json"], timeout=30).stdout.decode()
         )
-        self.assertGreater(stats["orphan_blobs"], 0)
         self.assertEqual(object_store_files(self.repo), [])
+        self.assertEqual(pack_files(self.repo), [])
+        self.assertGreater(stats["staging_dirs_removed"], 0)
 
     def test_killed_delete_keeps_confirmed_change(self):
         source = copy_fixture(self.tmp)

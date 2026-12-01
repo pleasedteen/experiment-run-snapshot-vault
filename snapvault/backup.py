@@ -1,15 +1,18 @@
 """Snapshot creation (backup).
 
-Metadata and blob publications are written under a short exclusive lock; the
-expensive part (hashing/copying bytes) happens outside it, so a paused backup
-never blocks a concurrent gc.
+Expensive work (reading and hashing source files) happens in a private
+staging directory outside the repository lock, so a paused backup never blocks
+a concurrent gc.  Nothing global is published during that phase: every blob
+stays in the private staging area and is pinned by name.  Publication happens
+in one short locked section at commit time, where small blobs are grouped into
+pack carriers and large blobs stay as loose objects.
 
-Commit protocol:
-  1. stream each source file into <repo>/tmp/backup-<id>.*/ , fsync it, hash it
-     and hard-link the staged copy into objects/ (global, content addressed)
+Commit protocol (all under the exclusive lock):
+  1. publish staged content: small blobs -> packs/<id>.pack(+.idx),
+     large blobs -> objects/<aa>/<sha>; content already in the store is shared
   2. write versions/<id>/manifest.json
-  3. write versions/<id>/objects/**/*.ref and refs.ok   (rebuildable index)
-  4. write versions/<id>/commit.json                     (the commit point)
+  3. write versions/<id>/refs.json          (single-file secondary index)
+  4. write versions/<id>/commit.json        (the commit point)
   5. merge the version entry into index.json
 Anything before 4 is invisible; step 5 is optional because index.json is
 derived from the per-version metadata.
@@ -28,6 +31,7 @@ from .objects import (
     read_json_file,
     write_version_dir,
 )
+from .packs import plan_packing
 from .store import Repository, VersionMeta, current_proc_start
 from .util import VaultError, is_regular_file, new_id, now_iso, test_pause, warn
 
@@ -73,9 +77,8 @@ def create_version(
 
     vid = new_id()
     staging = Staging(repo.tmp_root, vid, current_proc_start())
-    blobs = repo.blobs
-    staged: dict[str, str] = {}  # sha -> staged copy kept alive until commit
-    entry_objs: list[Entry] = []
+    staged: dict[str, str] = {}  # sha -> private staged copy kept until commit
+    entry_objs = []
     dedup_bytes = 0
     seen = 0
 
@@ -90,14 +93,15 @@ def create_version(
                 warn(f"skipping unreadable file: {rel}")
                 continue
             if sha in staged:
+                # Same content appears twice within this source tree.
                 dedup_bytes += size
                 os.unlink(incoming)
             else:
                 staging.pin(sha)
                 staged[sha] = staging.adopt(incoming, sha)
-                if blobs.exists(sha):
+                if repo.content_exists(sha):
+                    # Already stored by an earlier version: shared, not copied.
                     dedup_bytes += size
-                blobs.publish_file(staged[sha], sha)
             entry_objs.append(Entry(rel, sha, size, mode))
             seen += 1
             if hook is not None:
@@ -107,18 +111,7 @@ def create_version(
         created_at = now_iso()
         manifest, mbytes = build_manifest(vid, source_abs, message, entry_objs, created_at)
         with repo.lock():
-            # A gc that ran while this backup was paused may have removed
-            # published-but-unreferenced blobs.  Re-publish every blob from the
-            # private staging copies, under the lock, *before* committing, so a
-            # committed version never references a missing object.
-            for sha, staged_path in staged.items():
-                if not blobs.exists(sha):
-                    blobs.publish_file(staged_path, sha)
-            for sha in staged:
-                if not blobs.exists(sha):
-                    raise VaultError(
-                        f"object {sha} vanished during commit; aborting backup"
-                    )
+            _publish(repo, staging, staged)
             test_pause("before-commit", 0)
             vdir = write_version_dir(repo.versions_root, manifest, mbytes)
             commit = read_json_file(os.path.join(vdir, COMMIT_NAME))
@@ -137,3 +130,26 @@ def create_version(
         blob_count=manifest["blob_count"],
         deduplicated_bytes=dedup_bytes,
     )
+
+
+def _publish(repo: Repository, staging: Staging, staged: dict[str, str]) -> None:
+    """Publish all staged content under the caller's lock.
+
+    Small blobs are grouped into pack carriers; large blobs remain loose.
+    Content already present anywhere in the store (loose or packed) is shared
+    and never written twice.  Staging copies are the source of truth, so even
+    if a concurrent gc removed an unreferenced loose blob while this backup
+    was paused, the committed version still gets every object it references.
+    """
+    to_publish = {sha: path for sha, path in staged.items() if not repo.content_exists(sha)}
+    batches, loose_shas = plan_packing(to_publish)
+    for batch in batches:
+        repo.packs.write_pack(batch)
+    for sha in loose_shas:
+        repo.blobs.publish_file(staged[sha], sha)
+    # Final safety check: a committed version must reference nothing missing.
+    missing = [sha for sha in staged if not repo.content_exists(sha)]
+    if missing:
+        raise VaultError(
+            f"object {missing[0]} vanished during commit; aborting backup"
+        )

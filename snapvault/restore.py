@@ -15,10 +15,6 @@ from .util import (
     fsync_dir,
 )
 
-# Errors that mean the on-disk blob is unusable (not just "object was pruned").
-def _is_corruption(exc: BaseException) -> bool:
-    return isinstance(exc, CorruptObject)
-
 
 class FileProblem:
     def __init__(self, path: str, sha: str, kind: str, detail: str):
@@ -31,44 +27,76 @@ class FileProblem:
         return f"{self.path}: {self.kind} object {self.sha} ({self.detail})"
 
 
-def _copy_verified(blob_path: str, expected_sha: str, out_fh, expected_size: int | None) -> int:
-    """Stream blob -> out_fh, hashing as we go; raise CorruptObject on mismatch."""
+def _copy_verified(repo: Repository, sha: str, expected_size: int, out_fh) -> int:
+    """Stream one blob into out_fh, hashing as we go.
+
+    For packed content only the selected record is read and checked, so
+    corruption of another record in the same carrier cannot fail this call.
+    """
     h = hashlib.sha256()
     total = 0
-    try:
-        with open(blob_path, "rb") as src:
-            while True:
-                chunk = src.read(CHUNK)
+    loose = repo.blobs.path(sha)
+    if os.path.isfile(loose):
+        try:
+            with open(loose, "rb") as src:
+                while True:
+                    chunk = src.read(CHUNK)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    out_fh.write(chunk)
+                    total += len(chunk)
+        except FileNotFoundError:
+            raise CorruptObject(sha, "missing object")
+    else:
+        found = repo.packs.find(sha)
+        if found is None:
+            raise CorruptObject(sha, "missing object")
+        pack_id, entry = found
+        fh = repo.packs.open_span(pack_id, entry)
+        try:
+            remaining = entry["size"]
+            while remaining > 0:
+                chunk = fh.read(min(CHUNK, remaining))
                 if not chunk:
-                    break
+                    raise CorruptObject(sha, "truncated pack record")
                 h.update(chunk)
                 out_fh.write(chunk)
                 total += len(chunk)
-    except FileNotFoundError:
-        raise CorruptObject(expected_sha, "missing object")
+                remaining -= len(chunk)
+        finally:
+            fh.close()
     actual = h.hexdigest()
-    if actual != expected_sha:
-        raise CorruptObject(expected_sha, f"digest mismatch (got {actual})")
-    if expected_size is not None and total != expected_size:
-        raise CorruptObject(expected_sha, f"size mismatch ({total} != {expected_size})")
+    if actual != sha:
+        raise CorruptObject(sha, f"digest mismatch (got {actual})")
+    if total != expected_size:
+        raise CorruptObject(sha, f"size mismatch ({total} != {expected_size})")
     return total
 
 
 def verify_blob(repo: Repository, sha: str, size: int | None = None) -> None:
-    path = repo.blobs.path(sha)
-    if not os.path.isfile(path):
+    """Verify one blob wherever it is stored, reading only its own bytes."""
+    loose = repo.blobs.path(sha)
+    if os.path.isfile(loose):
+        h = hashlib.sha256()
+        with open(loose, "rb") as fh:
+            while True:
+                chunk = fh.read(CHUNK)
+                if not chunk:
+                    break
+                h.update(chunk)
+        if h.hexdigest() != sha:
+            raise CorruptObject(sha, "digest mismatch")
+        if size is not None and os.path.getsize(loose) != size:
+            raise CorruptObject(sha, "size mismatch")
+        return
+    found = repo.packs.find(sha)
+    if found is None:
         raise CorruptObject(sha, "missing object")
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(CHUNK)
-            if not chunk:
-                break
-            h.update(chunk)
-    if h.hexdigest() != sha:
-        raise CorruptObject(sha, "digest mismatch")
-    if size is not None and os.path.getsize(path) != size:
-        raise CorruptObject(sha, "size mismatch")
+    pack_id, entry = found
+    if size is not None and entry["size"] != size:
+        raise CorruptObject(sha, f"size mismatch ({entry['size']} != {size})")
+    repo.packs.span_verify(pack_id, entry)
 
 
 def restore_version(
@@ -141,7 +169,7 @@ def _restore_version_locked(
             fd, tmp = tempfile.mkstemp(prefix=".snapvault-restore.", dir=os.path.dirname(target))
             try:
                 with os.fdopen(fd, "wb") as out:
-                    _copy_verified(repo.blobs.path(e.sha256), e.sha256, out, e.size)
+                    _copy_verified(repo, e.sha256, e.size, out)
                     out.flush()
                     os.fsync(out.fileno())
                 os.chmod(tmp, e.mode or 0o644)
@@ -186,7 +214,9 @@ def restore_file_to(
 ) -> int:
     """Restore a single version file to an explicit *destination_file*.
 
-    Only that file's blob is read.  On corruption nothing is written.
+    Only that file's blob is read.  On corruption nothing is written and the
+    caller can use Repository.locate_blob() to enumerate every (version, path)
+    that shares the damaged content.
     """
     with repo.lock(shared=True):
         return _restore_file_to_locked(repo, version, relpath, destination_file)
@@ -211,7 +241,7 @@ def _restore_file_to_locked(
     )
     try:
         with os.fdopen(fd, "wb") as out:
-            _copy_verified(repo.blobs.path(entry.sha256), entry.sha256, out, entry.size)
+            _copy_verified(repo, entry.sha256, entry.size, out)
             out.flush()
             os.fsync(out.fileno())
         os.chmod(tmp, entry.mode or 0o644)

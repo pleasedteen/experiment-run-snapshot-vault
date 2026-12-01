@@ -20,7 +20,6 @@ from .util import (
     UsageError,
     VaultError,
     human_size,
-    pretty_json,
     warn,
 )
 
@@ -156,7 +155,17 @@ def cmd_restore(args) -> int:
                 repo, version, args.target, overwrite=not args.no_overwrite
             )
     except CorruptObject as exc:
-        _report_corruption([f"version {version.id}: {exc}"])
+        # Single-file restore failed: name every version/path that shares the
+        # damaged content, then leave the original destination untouched.
+        print(
+            f"refusing to restore version {version.id} file {args.file}: "
+            f"required content is damaged",
+            file=sys.stderr,
+        )
+        print(f"  version {version.id}  file {args.file}: {exc}", file=sys.stderr)
+        for vid, path in repo.locate_blob(exc.blob_id):
+            print(f"  also referenced by version {vid}  file {path}", file=sys.stderr)
+        print("  destination left unchanged", file=sys.stderr)
         return 1
     if problems:
         print(
@@ -169,11 +178,6 @@ def cmd_restore(args) -> int:
         return 1
     print(f"restored {written} file(s) from {version.id} -> {os.path.abspath(args.target)}")
     return 0
-
-
-def _report_corruption(problems):
-    for p in problems:
-        print(f"corrupt content: {p}", file=sys.stderr)
 
 
 def cmd_delete(args) -> int:
@@ -193,10 +197,16 @@ def cmd_gc(args) -> int:
         return 1 if stats.get("aborted") else 0
     verb = "would free" if stats["dry_run"] else "freed"
     print(
-        f"gc: {stats['live_blobs']} live, {stats['total_blobs']} total blobs; "
+        f"gc: {stats['live_blobs']} live, {stats['total_blobs']} total blobs in "
+        f"{stats.get('stored_packs', 0)} pack(s); "
         f"{stats['orphan_blobs']} unreferenced ({human_size(stats['orphan_bytes'])}), "
         f"{verb} {human_size(stats['orphan_bytes'])}"
     )
+    if stats.get("packs_removed") or stats.get("packs_compacted"):
+        print(
+            f"gc: removed {stats.get('packs_removed', 0)} dead pack(s), "
+            f"compacted {stats.get('packs_compacted', 0)} mixed pack(s)"
+        )
     if stats.get("pinned_blobs"):
         print(f"gc: {stats['pinned_blobs']} blob(s) held by running backups were not collected")
     if stats.get("staging_dirs_removed"):
@@ -228,9 +238,18 @@ def cmd_info(args) -> int:
         index = {}
     versions = repo.committed_versions()
     refs, problems = repo.reference_map()
-    blobs = list(repo.blobs.iter_entries())
+    loose = list(repo.blobs.iter_entries())
+    packed = repo.packs.all_shas()
+    stored = repo.stored_content()
+    pack_count = sum(1 for _ in repo.packs.iter_packs())
     live = set(refs)
-    orphan_bytes = sum(size for sha, _p, size in blobs if sha not in live)
+    orphan_bytes = sum(size for sha, size in stored.items() if sha not in live)
+    pack_bytes = 0
+    for _pid, path, _doc in repo.packs.iter_packs():
+        try:
+            pack_bytes += os.path.getsize(path)
+        except OSError:
+            pass
     doc = {
         "repo": repo.root,
         "index_state": state,
@@ -238,22 +257,31 @@ def cmd_info(args) -> int:
         "index_rebuild_sources": [
             "versions/<id>/commit.json",
             "versions/<id>/manifest.json (sha256 pinned by commit.json)",
-            "versions/<id>/objects/<aa>/<sha256>.ref (secondary)",
+            "versions/<id>/refs.json (or legacy objects/<aa>/<sha256>.ref)",
+            "packs/<aa>/<id>.idx (rebuildable from the carrier itself)",
             "tombstones/<id>.json",
         ],
         "versions": len(versions),
         "deleted": len(index.get("deleted", [])),
         "live_blobs": len(live),
-        "stored_blobs": len(blobs),
+        "stored_blobs": len(stored),
+        "stored_packs": pack_count,
+        "packed_records": len(packed),
+        "loose_blobs": len(loose),
+        "pack_bytes": pack_bytes,
         "unreferenced_bytes": orphan_bytes,
-        "problems": problems,
+        "problems": problems + repo.packs.problems,
     }
     if args.json:
         print(json.dumps(doc, indent=2, sort_keys=True))
         return 0
     print(f"repository:   {doc['repo']}")
     print(f"versions:     {doc['versions']} (deleted: {doc['deleted']})")
-    print(f"blobs:        {doc['live_blobs']} live / {doc['stored_blobs']} stored")
+    print(
+        f"blobs:        {doc['live_blobs']} live / {doc['stored_blobs']} stored "
+        f"({doc['packed_records']} in {doc['stored_packs']} pack(s), "
+        f"{doc['loose_blobs']} loose)"
+    )
     print(f"index.json:   {state}" + (" -> rebuildable from versions/* metadata" if state != "ok" else ""))
     print("index can be rebuilt from:")
     for src in doc["index_rebuild_sources"]:
@@ -262,12 +290,14 @@ def cmd_info(args) -> int:
         print(f"unreferenced: {human_size(doc['unreferenced_bytes'])} (run 'snapvault gc')")
     for p in problems:
         warn(p)
+    for p in repo.packs.problems:
+        warn(p)
     return 0
 
 
 def cmd_verify(args) -> int:
     from .objects import load_manifest
-    from .restore import verify_blob
+    from .packs import scan_pack
 
     repo = _repo(args.repo)
     bad = 0
@@ -286,12 +316,24 @@ def cmd_verify(args) -> int:
                     continue
                 seen.add(e.sha256)
                 try:
-                    verify_blob(repo, e.sha256, e.size)
+                    repo.verify_content(e.sha256, e.size)
                 except CorruptObject as exc:
                     print(f"version {version.id}: {e.path}: {exc}", file=sys.stderr)
                     bad += 1
             if not args.quiet:
                 print(f"version {version.id}: {len(entries)} file(s), {len(seen)} blob(s) verified")
+        if not args.version:
+            # Full repository check: every carrier must scan cleanly, even
+            # records no live version references any more.
+            for pack_id, path, _doc in repo.packs.iter_packs():
+                try:
+                    scan_pack(path)
+                except Exception as exc:  # CorruptPack
+                    print(str(exc), file=sys.stderr)
+                    bad += 1
+            for p in repo.packs.problems:
+                print(p, file=sys.stderr)
+                bad += 1
     return 1 if bad else 0
 
 

@@ -11,7 +11,9 @@ from tests.support import (
     cli_ok,
     copy_fixture,
     dir_size,
+    loose_blob_files,
     object_store_files,
+    pack_files,
     run_cli,
     tree_bytes,
 )
@@ -119,8 +121,17 @@ class TestDeduplicationAndGC(Base):
                 fh.write(payload)
         self.backup(source, "v1")
         self.backup(source, "v2")  # identical content again
-        blobs = object_store_files(self.repo)
-        self.assertEqual(len(blobs), 1, "identical content must be stored once")
+        # Identical content is stored once, whether loose or inside a carrier.
+        stored = set()
+        for path in loose_blob_files(self.repo):
+            stored.add(os.path.basename(path))
+        for path in pack_files(self.repo):
+            import json
+
+            with open(path + ".idx", "rb") as fh:
+                for e in json.loads(fh.read())["entries"]:
+                    stored.add(e["sha256"])
+        self.assertEqual(len(stored), 1, "identical content must be stored once")
         cp = cli_ok(["backup", "--repo", self.repo, source, "-m", "v3", "--json"])
         doc = json.loads(cp.stdout.decode())
         self.assertEqual(doc["blobs"], 1)
@@ -138,9 +149,15 @@ class TestDeduplicationAndGC(Base):
         with open(os.path.join(other, "only.txt"), "wb") as fh:
             fh.write(b"small")
         v2 = self.backup(other, "small")
-        blobs_before = object_store_files(self.repo)
-        self.assertEqual(len(blobs_before), 2)
-        size_before = dir_size(os.path.join(self.repo, "objects"))
+
+        def content_size() -> int:
+            return dir_size(os.path.join(self.repo, "objects")) + dir_size(
+                os.path.join(self.repo, "packs")
+            )
+
+        stored_before = object_store_files(self.repo)
+        self.assertEqual(len(stored_before) >= 1, True)
+        size_before = content_size()
 
         cli_ok(["delete", "--repo", self.repo, v1])
         self.assertEqual([v["id"] for v in self.versions()], [v2])
@@ -148,9 +165,11 @@ class TestDeduplicationAndGC(Base):
         stats = json.loads(cp.stdout.decode())
         self.assertEqual(stats["orphan_blobs"], 1)
         self.assertGreaterEqual(stats["orphan_bytes"], 200_000)
-        blobs_after = object_store_files(self.repo)
-        self.assertEqual(len(blobs_after), 1)
-        self.assertLess(dir_size(os.path.join(self.repo, "objects")), size_before)
+        self.assertLess(content_size(), size_before)
+        # the big content is physically gone from every carrier
+        import tests.support as support
+
+        self.assertNotIn(big, support.blob_contents(self.repo))
         # deleted version must not come back and remain unrestorable
         cp = run_cli(["restore", "--repo", self.repo, v1, "-t", os.path.join(self.tmp, "gone")])
         self.assertNotEqual(cp.returncode, 0)

@@ -25,6 +25,7 @@ from .util import (
 MANIFEST_NAME = "manifest.json"
 COMMIT_NAME = "commit.json"
 REFS_OK_NAME = "refs.ok"
+REFS_NAME = "refs.json"
 OBJECTS_DIR = "objects"
 
 
@@ -247,11 +248,78 @@ def build_manifest(
     return manifest, pretty_json(manifest)
 
 
+def build_compact_refs(manifest: dict, manifest_sha: str) -> dict:
+    """The single-file secondary reference index for a version."""
+    grouped: dict[str, dict] = {}
+    for f in manifest["files"]:
+        ref = grouped.setdefault(f["sha256"], {"size": f["size"], "paths": []})
+        ref["paths"].append(f["path"])
+    refs = {
+        sha: {
+            "sha256": sha,
+            "size": ref["size"],
+            "paths": sorted(ref["paths"], key=os.fsencode),
+        }
+        for sha, ref in sorted(grouped.items())
+    }
+    return {
+        "format": 1,
+        "kind": "snapvault-version-refs",
+        "version": manifest["version"],
+        "manifest_sha256": manifest_sha,
+        "count": len(refs),
+        "refs": refs,
+    }
+
+
 def write_version_dir(versions_root: str, manifest: dict, manifest_bytes: bytes) -> str:
-    """Materialize a version directory; commit.json is deliberately last.
+    """Materialize a version directory in the compact layout.
+
+    Files written (commit point deliberately last):
+      1. manifest.json        (authoritative path -> blob map)
+      2. refs.json            (single-file secondary reference index)
+      3. commit.json          (only this makes the version visible)
 
     The caller must hold the repository lock.  A directory without a valid
     commit.json is never considered a version and can be swept by gc.
+    """
+    vid = manifest["version"]
+    vdir = os.path.join(versions_root, vid)
+    os.makedirs(vdir, exist_ok=True)
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    write_atomic(os.path.join(vdir, MANIFEST_NAME), manifest_bytes)
+    write_atomic(
+        os.path.join(vdir, REFS_NAME),
+        canonical_json(build_compact_refs(manifest, manifest_sha)),
+    )
+    test_pause("after-manifest", 0)
+
+    commit = {
+        "format": 1,
+        "id": vid,
+        "committed_at": time.time_ns(),
+        "committed_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "created_at": manifest["created_at"],
+        "source": manifest["source"],
+        "message": manifest["message"],
+        "manifest_sha256": manifest_sha,
+        "file_count": manifest["file_count"],
+        "total_bytes": manifest["total_bytes"],
+        "blob_count": manifest["blob_count"],
+    }
+    write_atomic(os.path.join(vdir, COMMIT_NAME), pretty_json(commit))
+    test_pause("after-commit", 0)
+    fsync_dir(versions_root)
+    return vdir
+
+
+def write_legacy_version_dir(
+    versions_root: str, manifest: dict, manifest_bytes: bytes
+) -> str:
+    """Materialize the pre-pack layout (one .ref file per blob).
+
+    Kept so tests can build old-format repositories and prove that new code
+    keeps reading, restoring and collecting them.
     """
     vid = manifest["version"]
     vdir = os.path.join(versions_root, vid)
@@ -274,7 +342,6 @@ def write_version_dir(versions_root: str, manifest: dict, manifest_bytes: bytes)
         fsync_dir(os.path.join(objects_dir, sha[:2]))
     fsync_dir(objects_dir)
     write_atomic(os.path.join(vdir, REFS_OK_NAME), (manifest_sha + "\n").encode("ascii"))
-    test_pause("after-manifest", 0)
 
     commit = {
         "format": 1,
@@ -290,7 +357,6 @@ def write_version_dir(versions_root: str, manifest: dict, manifest_bytes: bytes)
         "blob_count": manifest["blob_count"],
     }
     write_atomic(os.path.join(vdir, COMMIT_NAME), pretty_json(commit))
-    test_pause("after-commit", 0)
     fsync_dir(versions_root)
     return vdir
 
@@ -315,25 +381,3 @@ def load_manifest(vdir: str, manifest_sha: str) -> list[Entry]:
     for f in doc.get("files", []):
         entries.append(Entry(f["path"], f["sha256"], int(f["size"]), int(f.get("mode", 0o644))))
     return entries
-
-
-def regenerate_refs(vdir: str, manifest_sha: str) -> int:
-    """Rebuild objects/**/*.ref from the manifest.  Returns refs written."""
-    entries = load_manifest(vdir, manifest_sha)
-    objects_dir = os.path.join(vdir, OBJECTS_DIR)
-    rmtree_quiet(objects_dir)
-    os.makedirs(objects_dir, exist_ok=True)
-    grouped: dict[str, dict] = {}
-    for e in entries:
-        ref = grouped.setdefault(e.sha256, {"size": e.size, "paths": []})
-        ref["paths"].append(e.path)
-    for sha, ref in grouped.items():
-        write_atomic(
-            os.path.join(objects_dir, sha[:2], sha + ".ref"),
-            canonical_json(
-                {"sha256": sha, "size": ref["size"], "paths": sorted(ref["paths"], key=os.fsencode)}
-            ),
-        )
-        fsync_dir(os.path.join(objects_dir, sha[:2]))
-    write_atomic(os.path.join(vdir, REFS_OK_NAME), (manifest_sha + "\n").encode("ascii"))
-    return len(grouped)

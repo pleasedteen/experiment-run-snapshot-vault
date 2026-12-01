@@ -51,14 +51,34 @@ details. `list --deleted` shows tombstones; `gc --dry-run` previews; `gc
   index.json              # derived: versions, references, tombstones (rebuildable)
   versions/<id>/
     manifest.json         # path -> sha256 / size / mode for every file
-    objects/<aa>/<sha>.ref  # reference index derived from the manifest (secondary)
-    refs.ok               # digest of the manifest the refs were built from
+    refs.json             # single-file reference index derived from the manifest
     commit.json           # the commit point; only this makes a version visible
-  objects/<aa>/<sha256>   # global content store, one copy per distinct content
+  packs/<aa>/<id>.pack    # packed carrier: many small blobs in one file
+  packs/<aa>/<id>.idx     # offset index, fully rebuildable by scanning the .pack
+  objects/<aa>/<sha256>   # loose store for large blobs and pre-pack repositories
   tombstones/<id>.json    # durable deletion records, independent of index.json
   tmp/backup-<id>.*/      # private staging for an in-progress backup
   locks/repo.lock         # cross-process flock
 ```
+
+Repositories written by older releases used `versions/<id>/objects/<aa>/<sha>.ref`
+(one reference file per blob) plus a `refs.ok` marker and stored every blob
+loosely. Those repositories keep working unchanged: the old reference trees and
+loose blobs are still read, restored and collected, and new backups in the same
+repository use the packed layout. The manifest has always been the
+authoritative, digest-pinned source, so both layouts rebuild identically.
+
+### Why small files are cheap to archive
+
+A blob of at most 1 MiB is appended to a **pack carrier** instead of getting its
+own inode. Each carrier is one self-describing file (`SP1` records carrying an
+embedded length and per-record sha256) with a rebuildable offset index. Archiving
+200 distinct 1 KiB files into an empty repository therefore creates one carrier
+plus one index, instead of 200 blob files and 200 reference files; the whole
+repository stays well under 40 files and directories. Blobs larger than the
+packing threshold stay loose so a big file never has to be rewritten when a
+carrier is compacted. Identical content is still stored exactly once, whether it
+lands in a carrier or in the loose store.
 
 ### Why restore is exact
 
@@ -81,21 +101,27 @@ happens outside it.
 
 ### Backup commit order
 
-1. stream each file into private staging, `fsync`, hash;
-2. hard-link the staged file into the global `objects/`;
+1. stream each file into private staging, `fsync`, hash, and pin its name;
+2. take the short exclusive lock and publish: small staged blobs are grouped
+   into pack carriers (`packs/**/*.pack` + rebuildable `.idx`), large blobs are
+   published loose; content already present anywhere is shared, not rewritten;
 3. write `manifest.json`;
-4. write `objects/**/*.ref` + `refs.ok`;
+4. write the single-file `refs.json`;
 5. **write `commit.json`** (the commit point);
 6. rewrite the derived `index.json`.
 
+Nothing global is published before step 2, so the expensive read/hash phase
+holds no lock and a concurrent `gc` cannot race a half-published blob.
+
 - Crash before step 5: the version directory has no `commit.json`; `list`
-  never shows it and `gc` removes it. **An interrupted backup is either fully
-  visible or completely invisible.**
+  never shows it and `gc` removes it together with its staging. **An
+  interrupted backup is either fully visible or completely invisible.**
 - Crash after step 5: the version is confirmed and is visible when the
   repository is reopened. `index.json` is derived and is rebuilt if missing.
-- If a concurrent `gc` removed the backup's blobs while it was suspended, the
-  backup re-publishes them from its private staging copies under the lock
-  before committing, so **a published version is always fully restorable**.
+- The locked publication reuses the private staging copies, so even if a
+  concurrent `gc` collected an unreferenced loose blob while the backup was
+  suspended, every object a committed version references is republished first;
+  **a published version is always fully restorable**.
 
 ### Delete
 
@@ -108,23 +134,37 @@ if `index.json` is later replaced with an old copy.
 
 ### Garbage collection
 
-Under the lock, `gc` computes the blob references of every committed version
-(manifest first, `.ref` as a fallback) and deletes unreferenced blobs that are
-not pinned by a **live** backup. It also removes dead staging directories,
-`.trash-*` leftovers, and tombstoned version directories. If a version's
-manifest and reference index are both unreadable, `gc` refuses to delete
-anything (a read error must never become data loss) unless `--force` is given.
+Under the lock, `gc` first fully scans every pack carrier (all embedded record
+digests and the carrier digest) and computes the blob references of every
+committed version (manifest first, `refs.json` / legacy `.ref` as a fallback).
+A structurally damaged carrier, or a version whose manifest and reference
+index are both unreadable, makes `gc` refuse to delete or rewrite anything — a
+read error must never become data loss — unless `--force` is given.
+
+Each carrier is then classified:
+
+- **dead** — none of its records have a live reference: the carrier and its
+  index are deleted;
+- **fully live** — every record is still referenced: left untouched;
+- **mixed** — some records are dead: the carrier is rewritten with only the
+  live records, then the old one is unlinked.
+
+Loose blobs with no live reference are deleted, as are dead staging
+directories, `.trash-*` leftovers and tombstoned version directories. A
+compaction writes and indexes the replacement carrier before removing the old
+one, so if the process is killed mid-`gc` the store stays consistent: surviving
+versions restore after reopen and re-running `gc` converges (a harmless
+duplicate carrier, if any, is collected on the next pass).
 
 ### Pausing a large backup
 
-Each file is pinned before its blob is published, and staging records its
-PID and process start time. `gc` trusts a pin only while the owning process
-is alive:
+Each file is pinned by name while it is staged, and staging records its PID and
+process start time. `gc` trusts a pin only while the owning process is alive:
 
 - a suspended backup never blocks `gc`;
 - `gc` still frees content unrelated to that backup that has no references;
-- when the backup resumes it re-publishes any blob that was collected, then
-  commits normally, and the published version restores completely.
+- when the backup resumes it publishes from its still-intact staging copies,
+  then commits normally, and the published version restores completely.
 
 ---
 
@@ -133,14 +173,18 @@ is alive:
 - **Whole-version restore** verifies every required blob first. If any is
   missing or corrupt, nothing is written: the destination is left untouched and
   stderr names the affected version and file, exit code 1.
-- **Single-file restore** reads only that file's blob; damage elsewhere does
-  not prevent it.
+- **Single-file restore** reads and verifies only that file's record — for a
+  packed blob that is one offset/length span inside the carrier, hashed as it is
+  copied — so damage to another blob, even in the *same* carrier, does not
+  prevent it. If the selected content itself is damaged, stderr lists every
+  version and path that references it and the original destination is kept.
 - Restore always writes to temporary files, fsyncs, and renames into place, so
   a failure never leaves a half-written file.
 
 ```
-snapvault: refusing to restore version 3f2a...: required content is damaged
-  version 3f2a...  file nested/raw.bin: corrupt object 9c1d...
+snapvault: refusing to restore version 3f2a... file nested/raw.bin: required content is damaged
+  version 3f2a...  file nested/raw.bin: corrupt object 9c1d...: digest mismatch
+  also referenced by version 71be...  file copy/raw.bin
   destination left unchanged
 ```
 
@@ -153,7 +197,9 @@ snapvault: refusing to restore version 3f2a...: required content is damaged
 ```
 versions/*/commit.json                     # existence, order, manifest digest
 versions/*/manifest.json                   # path -> blob map (digest-pinned)
-versions/*/objects/**/<sha>.ref            # reference index (secondary)
+versions/*/refs.json                       # compact reference index (secondary)
+versions/*/objects/**/<sha>.ref            # legacy reference index (secondary)
+packs/**/*.idx                             # rebuilt from the .pack carrier itself
 tombstones/*.json                          # deletions
 ```
 
@@ -199,10 +245,14 @@ a concurrent `gc` cannot unlink a blob mid-read.
 
 Standard-library `unittest` only; all data is created in temporary
 directories; no network. The fixture is `tests/fixtures/sample_data/` (nested
-directories, duplicate content, an empty file, a Unicode file name). The 25
-tests cover whole-version and single-file restores with byte equality, an
-unchanged source directory, cross-path and cross-version deduplication, real
-space reclamation after delete, index rebuild from missing/corrupt/rolled-back
-copies, deletions surviving index loss, corruption detection with an untouched
-destination, a paused backup with a concurrent `gc`, and recovery after
-backup/delete/gc processes are killed mid-flight.
+directories, duplicate content, an empty file, a Unicode file name). The suite
+covers whole-version and single-file restores with byte equality, an unchanged
+source directory, cross-path and cross-version deduplication, the 40-entry
+inode budget for 200 distinct 1 KiB files, mixed live/dead carrier compaction
+with real space reclamation, pack-index rebuild from a lost or corrupt `.idx`,
+`gc` refusal on a damaged carrier, index rebuild from missing/corrupt/
+rolled-back copies, deletions surviving index loss, corruption detection with
+an untouched destination and full affected-version reporting, pre-pack and
+packed versions coexisting in one repository, a paused backup with a
+concurrent `gc`, and recovery after backup/delete/gc processes are killed
+mid-flight (including a `gc` killed while compacting).

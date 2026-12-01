@@ -8,11 +8,14 @@ from dataclasses import dataclass
 from .objects import (
     COMMIT_NAME,
     OBJECTS_DIR,
+    REFS_NAME,
     BlobStore,
     load_manifest,
     read_json_file,
 )
+from .packs import PACKS_DIR, PackStore
 from .util import (
+    CorruptObject,
     FileLock,
     NotFoundError,
     fsync_dir,
@@ -87,6 +90,7 @@ class Repository:
         self.locks_root = os.path.join(self.root, LOCKS_DIR)
         self.tombstone_root = os.path.join(self.root, TOMBSTONE_DIR)
         self.blobs = BlobStore(os.path.join(self.root, "objects"))
+        self.packs = PackStore(os.path.join(self.root, PACKS_DIR))
         self.index_path = os.path.join(self.root, INDEX_FILE)
         self._locked_index: dict | None = None
 
@@ -214,11 +218,31 @@ class Repository:
         return out
 
     def _disk_refs(self, version: VersionMeta) -> dict[str, set[str]] | None:
-        """sha -> paths from objects/**/*.ref, or None if stored refs are gone."""
+        """sha -> paths from the stored secondary reference index.
+
+        Understands both layouts: the compact single-file refs.json and the
+        legacy per-blob objects/<aa>/<sha>.ref tree.  Returns None when neither
+        is usable.
+        """
+        compact = os.path.join(version.dir, REFS_NAME)
+        try:
+            doc = read_json_file(compact)
+            if isinstance(doc, dict) and doc.get("kind") == "snapvault-version-refs":
+                if doc.get("manifest_sha256") not in ("", version.manifest_sha):
+                    return None
+                out: dict[str, set[str]] = {}
+                for ref in doc.get("refs", {}).values():
+                    sha = ref.get("sha256")
+                    if isinstance(sha, str) and len(sha) == 64:
+                        out.setdefault(sha, set()).update(ref.get("paths", []))
+                if out:
+                    return out
+        except (OSError, ValueError):
+            pass
         objects_dir = os.path.join(version.dir, OBJECTS_DIR)
         if not os.path.isdir(objects_dir):
             return None
-        out: dict[str, set[str]] = {}
+        legacy: dict[str, set[str]] = {}
         found = 0
         for fan in os.listdir(objects_dir):
             fan_dir = os.path.join(objects_dir, fan)
@@ -228,14 +252,50 @@ class Repository:
                 if not name.endswith(".ref"):
                     continue
                 try:
-                    doc = read_json_file(os.path.join(fan_dir, name))
+                    ref_doc = read_json_file(os.path.join(fan_dir, name))
                 except (OSError, ValueError):
                     continue
-                sha = doc.get("sha256")
+                sha = ref_doc.get("sha256")
                 if isinstance(sha, str) and len(sha) == 64:
-                    out.setdefault(sha, set()).update(doc.get("paths", []))
+                    legacy.setdefault(sha, set()).update(ref_doc.get("paths", []))
                     found += 1
-        return out if found else None
+        return legacy if found else None
+
+    # -- unified content access (loose blobs and pack carriers) -----------
+    def content_exists(self, sha: str) -> bool:
+        return self.blobs.exists(sha) or self.packs.contains(sha)
+
+    def locate_content(self, sha: str):
+        """Return ('loose', path) or ('pack', (pack_id, entry)) or None."""
+        if self.blobs.exists(sha):
+            return "loose", self.blobs.path(sha)
+        found = self.packs.find(sha)
+        if found is not None:
+            return "pack", found
+        return None
+
+    def verify_content(self, sha: str, size: int | None = None) -> None:
+        """Verify one blob wherever it lives, reading only its own bytes."""
+        from .restore import verify_blob
+
+        loose = self.blobs.path(sha)
+        if os.path.isfile(loose):
+            verify_blob(self, sha, size)
+            return
+        found = self.packs.find(sha)
+        if found is None:
+            raise CorruptObject(sha, "missing object")
+        pack_id, entry = found
+        if size is not None and entry["size"] != size:
+            raise CorruptObject(sha, f"size mismatch ({entry['size']} != {size})")
+        self.packs.span_verify(pack_id, entry)
+
+    def stored_content(self) -> dict[str, int]:
+        """sha -> size for every physically stored blob (loose and packed)."""
+        out = self.packs.all_shas()
+        for sha, _path, size in self.blobs.iter_entries():
+            out.setdefault(sha, size)
+        return out
 
     def reference_map(self) -> tuple[dict[str, set[str]], list[str]]:
         """All live blob references across committed versions.
@@ -360,7 +420,8 @@ class Repository:
             "derived_from": [
                 "versions/*/commit.json",
                 "versions/*/manifest.json (sha256 checked against commit)",
-                "versions/*/objects/**/*.ref",
+                "versions/*/refs.json or legacy objects/**/*.ref",
+                "packs/**/*.idx (rebuildable from the carrier itself)",
             ],
             "generation": generation,
             "updated_at": now_iso(),
@@ -481,55 +542,199 @@ class Repository:
             refs, problems = self.reference_map()
             pinned, pins_ignored = self._live_pins(live_only=True)
             live = set(refs) | pinned
-            blobs = list(self.blobs.iter_entries())
-            orphans = [(sha, path, size) for sha, path, size in blobs if sha not in live]
-            orphan_bytes = sum(size for _, _, size in orphans)
-            unsafe = any("both manifest and reference index unreadable" in p for p in problems)
-            if unsafe and not force:
+            # A full structural scan before any destructive step: a damaged
+            # carrier must never be deleted or compacted around silently.
+            pack_problems = self.packs.check_packs()
+            stored = self.stored_content()
+            loose = list(self.blobs.iter_entries())
+            loose_orphans = [
+                (sha, path, size) for sha, path, size in loose if sha not in live
+            ]
+            pack_plan = self._pack_gc_plan(live)
+            # A damaged carrier cannot be trusted: never delete or rewrite
+            # around it unless the caller explicitly forces the issue.
+            unsafe_pack = bool(pack_problems)
+            unsafe_refs = any(
+                "both manifest and reference index unreadable" in p for p in problems
+            )
+            if (unsafe_refs or unsafe_pack) and not force:
+                detail = list(problems)
+                if unsafe_pack:
+                    detail.extend(
+                        f"{p} (a damaged pack blocks collection; use --force to override)"
+                        for p in pack_problems
+                    )
+                    detail.append(
+                        "refusing to collect: a pack carrier is damaged; "
+                        "run with --force to override"
+                    )
+                else:
+                    detail.append(
+                        "refusing to collect: a version's references are unreadable; "
+                        "run with --force to override"
+                    )
+                return self._empty_gc_stats(
+                    refs, pinned, loose, pack_plan, pins_ignored, detail, dry_run, True
+                )
+            orphan_blob_count = len(loose_orphans) + pack_plan["dead_record_count"]
+            orphan_bytes = (
+                sum(size for _, _, size in loose_orphans) + pack_plan["dead_record_bytes"]
+            )
+            test_pause("gc-orphans", orphan_blob_count)
+            if dry_run:
                 return {
                     "live_blobs": len(refs),
                     "pinned_blobs": len(pinned),
-                    "total_blobs": len(blobs),
-                    "orphan_blobs": 0,
-                    "orphan_bytes": 0,
+                    "total_blobs": len(stored),
+                    "stored_packs": pack_plan["total_packs"],
+                    "orphan_blobs": orphan_blob_count,
+                    "orphan_bytes": orphan_bytes,
+                    "packs_removed": len(pack_plan["dead_packs"]),
+                    "packs_compacted": len(pack_plan["mixed_packs"]),
                     "staging_dirs_removed": 0,
                     "staging_bytes_freed": 0,
                     "incomplete_versions_removed": 0,
                     "abandoned_pins_ignored": pins_ignored,
-                    "problems": problems + [
-                        "refusing to collect: a version's references are unreadable; "
-                        "run with --force to override"
-                    ],
+                    "problems": list(problems) + list(self.packs.problems),
                     "dry_run": dry_run,
-                    "aborted": True,
+                    "aborted": False,
                 }
-            freed_staging = 0
-            swept_dirs = 0
-            swept_incomplete = 0
-            test_pause("gc-orphans", len(orphans))
-            if not dry_run:
-                for sha, path, _size in orphans:
-                    unlink_quiet(path)
-                self.blobs.prune_empty_dirs()
-                freed_staging, swept_dirs = self._sweep_tmp()
-                self._sweep_trash()
-                self._sweep_tombstoned_versions()
-                swept_incomplete = self._sweep_incomplete_versions()
-                self.rebuild_index(force=False, locked=True)
+            # Loose objects with no live reference.
+            for sha, path, _size in loose_orphans:
+                unlink_quiet(path)
+            self.blobs.prune_empty_dirs()
+            # Carriers: dead packs deleted, mixed ones compacted to only the
+            # records that still have a reference.
+            test_pause("gc-compact", len(pack_plan["mixed_packs"]))
+            for pack_id in pack_plan["dead_packs"]:
+                self.packs.delete_pack(pack_id)
+            for pack_id, keep_shas in pack_plan["mixed_packs"]:
+                self._compact_pack(pack_id, keep_shas)
+            self.packs.prune_empty_dirs()
+            self.packs.sweep_tmp()
+            self.packs.sweep_orphan_indexes()
+            freed_staging, swept_dirs = self._sweep_tmp()
+            self._sweep_trash()
+            self._sweep_tombstoned_versions()
+            swept_incomplete = self._sweep_incomplete_versions()
+            self.rebuild_index(force=False, locked=True)
             return {
                 "live_blobs": len(refs),
                 "pinned_blobs": len(pinned),
-                "total_blobs": len(blobs),
-                "orphan_blobs": len(orphans),
+                "total_blobs": len(stored),
+                "stored_packs": pack_plan["total_packs"],
+                "orphan_blobs": orphan_blob_count,
                 "orphan_bytes": orphan_bytes,
+                "packs_removed": len(pack_plan["dead_packs"]),
+                "packs_compacted": len(pack_plan["mixed_packs"]),
                 "staging_dirs_removed": swept_dirs,
                 "staging_bytes_freed": freed_staging,
                 "incomplete_versions_removed": swept_incomplete,
                 "abandoned_pins_ignored": pins_ignored,
-                "problems": problems,
+                "problems": list(problems) + list(self.packs.problems),
                 "dry_run": dry_run,
                 "aborted": False,
             }
+
+    def _empty_gc_stats(
+        self, refs, pinned, loose, pack_plan, pins_ignored, problems, dry_run, aborted
+    ) -> dict:
+        return {
+            "live_blobs": len(refs),
+            "pinned_blobs": len(pinned),
+            "total_blobs": len(loose) + pack_plan["total_records"],
+            "stored_packs": pack_plan["total_packs"],
+            "orphan_blobs": 0,
+            "orphan_bytes": 0,
+            "packs_removed": 0,
+            "packs_compacted": 0,
+            "staging_dirs_removed": 0,
+            "staging_bytes_freed": 0,
+            "incomplete_versions_removed": 0,
+            "abandoned_pins_ignored": pins_ignored,
+            "problems": problems,
+            "dry_run": dry_run,
+            "aborted": aborted,
+        }
+
+    def _pack_gc_plan(self, live: set[str]) -> dict:
+        """Classify every carrier as dead, fully-live, or mixed.
+
+        Mixed carriers carry both referenced and orphaned records and are
+        rewritten with only the live ones.  Re-running gc after a crash simply
+        re-classifies the carriers left on disk, so the work always converges.
+        """
+        dead_packs: list[str] = []
+        mixed_packs: list[tuple[str, list[str]]] = []
+        dead_record_count = 0
+        dead_record_bytes = 0
+        total_packs = 0
+        total_records = 0
+        for pack_id, _path, doc in self.packs.iter_packs():
+            total_packs += 1
+            entries = doc["entries"]
+            total_records += len(entries)
+            keep = [e for e in entries if e["sha256"] in live]
+            if not keep:
+                dead_packs.append(pack_id)
+                dead_record_count += len(entries)
+                dead_record_bytes += sum(e["size"] for e in entries)
+            elif len(keep) == len(entries):
+                continue  # fully live: leave the carrier untouched
+            else:
+                mixed_packs.append((pack_id, [e["sha256"] for e in keep]))
+                dead_record_count += len(entries) - len(keep)
+                dead_record_bytes += sum(
+                    e["size"] for e in entries if e["sha256"] not in live
+                )
+        return {
+            "dead_packs": sorted(dead_packs),
+            "mixed_packs": mixed_packs,
+            "dead_record_count": dead_record_count,
+            "dead_record_bytes": dead_record_bytes,
+            "total_packs": total_packs,
+            "total_records": total_records,
+        }
+
+    def _compact_pack(self, pack_id: str, keep_shas: list[str]) -> None:
+        """Rewrite one carrier keeping only *keep_shas*.
+
+        The replacement is fully written and indexed before the old carrier
+        is unlinked, so a crash either keeps the old carrier or leaves both
+        (the duplicate is harmless and converges on the next gc).
+        """
+        from .packs import HEADER_SIZE
+
+        pack_path = self.packs.pack_path(pack_id)
+        doc = self.packs._load().get(pack_id)
+        if doc is None:
+            return
+        by_sha = {e["sha256"]: e for e in doc["entries"]}
+        tmp_dir = os.path.join(self.tmp_root, f"compact-{new_id()}")
+        os.makedirs(tmp_dir, exist_ok=True)
+        try:
+            records: list[tuple[str, str]] = []
+            with open(pack_path, "rb") as fh:
+                for sha in keep_shas:
+                    entry = by_sha.get(sha)
+                    if entry is None:
+                        continue
+                    part = os.path.join(tmp_dir, sha)
+                    fh.seek(entry["offset"] + HEADER_SIZE)
+                    remaining = entry["size"]
+                    with open(part, "wb") as out:
+                        while remaining > 0:
+                            chunk = fh.read(min(1024 * 1024, remaining))
+                            if not chunk:
+                                raise CorruptObject(sha, "truncated while compacting pack")
+                            out.write(chunk)
+                            remaining -= len(chunk)
+                    records.append((sha, part))
+            if records:
+                self.packs.write_pack(records)
+        finally:
+            rmtree_quiet(tmp_dir)
+        self.packs.delete_pack(pack_id)
 
     def _live_pins(self, live_only: bool) -> tuple[set[str], int]:
         """Blobs pinned by a backup whose process is still alive.
