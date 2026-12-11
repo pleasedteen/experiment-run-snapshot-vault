@@ -30,6 +30,7 @@ from .objects import (
 )
 from .store import Repository, VersionMeta, current_proc_start
 from .util import VaultError, is_regular_file, new_id, now_iso, test_pause, warn
+from .writelog import import_write_log  # re-exported for the write-log import API
 
 
 @dataclass

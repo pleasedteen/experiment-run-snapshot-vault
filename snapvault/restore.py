@@ -5,7 +5,7 @@ import hashlib
 import os
 import tempfile
 
-from .objects import load_manifest
+from .objects import block_length, load_manifest
 from .store import Repository, VersionMeta
 from .util import (
     CHUNK,
@@ -14,6 +14,8 @@ from .util import (
     VaultError,
     fsync_dir,
 )
+
+DEFAULT_BLOCK_SIZE = 4096
 
 # Errors that mean the on-disk blob is unusable (not just "object was pruned").
 def _is_corruption(exc: BaseException) -> bool:
@@ -71,6 +73,30 @@ def verify_blob(repo: Repository, sha: str, size: int | None = None) -> None:
         raise CorruptObject(sha, "size mismatch")
 
 
+def entry_content_specs(entry) -> list[tuple[str, int]]:
+    """Return ``(content_sha, expected_size)`` for every object in an entry."""
+    if entry.blocks:
+        block_size = entry.block_size or DEFAULT_BLOCK_SIZE
+        return [
+            (
+                sha,
+                block_length(entry.size, block_size, i, len(entry.blocks)),
+            )
+            for i, sha in enumerate(entry.blocks)
+        ]
+    return [(entry.sha256, entry.size)]
+
+
+def copy_entry_verified(repo: Repository, entry, out_fh) -> int:
+    """Copy an ordinary entry or a block-backed image, verifying every object."""
+    total = 0
+    for sha, expected_size in entry_content_specs(entry):
+        total += _copy_verified(repo.blobs.path(sha), sha, out_fh, expected_size)
+    if entry.blocks and total != entry.size:
+        raise CorruptObject(entry.sha256, f"block assembly size mismatch ({total} != {entry.size})")
+    return total
+
+
 def restore_version(
     repo: Repository,
     version: VersionMeta,
@@ -111,21 +137,26 @@ def _restore_version_locked(
         entries = selected
 
     problems: list[FileProblem] = []
-    checked: set[str] = set()
+    sha_entries: dict[str, list] = {}
+    sha_sizes: dict[str, int] = {}
     for e in entries:
-        if e.sha256 in checked:
+        for sha, size in entry_content_specs(e):
+            sha_entries.setdefault(sha, []).append(e)
+            sha_sizes.setdefault(sha, size)
+
+    checked: set[str] = set()
+    for sha, size in sha_sizes.items():
+        if sha in checked:
             continue
-        checked.add(e.sha256)
+        checked.add(sha)
         try:
-            verify_blob(repo, e.sha256, e.size)
+            verify_blob(repo, sha, size)
         except CorruptObject as exc:
-            for f in entries:
-                if f.sha256 == e.sha256:
-                    problems.append(FileProblem(f.path, f.sha256, "corrupt", str(exc)))
+            for f in sha_entries[sha]:
+                problems.append(FileProblem(f.path, sha, "corrupt", str(exc)))
         except FileNotFoundError:
-            for f in entries:
-                if f.sha256 == e.sha256:
-                    problems.append(FileProblem(f.path, f.sha256, "missing", "missing object"))
+            for f in sha_entries[sha]:
+                problems.append(FileProblem(f.path, sha, "missing", "missing object"))
     if problems:
         return 0, problems
 
@@ -141,7 +172,7 @@ def _restore_version_locked(
             fd, tmp = tempfile.mkstemp(prefix=".snapvault-restore.", dir=os.path.dirname(target))
             try:
                 with os.fdopen(fd, "wb") as out:
-                    _copy_verified(repo.blobs.path(e.sha256), e.sha256, out, e.size)
+                    copy_entry_verified(repo, e, out)
                     out.flush()
                     os.fsync(out.fileno())
                 os.chmod(tmp, e.mode or 0o644)
@@ -211,7 +242,7 @@ def _restore_file_to_locked(
     )
     try:
         with os.fdopen(fd, "wb") as out:
-            _copy_verified(repo.blobs.path(entry.sha256), entry.sha256, out, entry.size)
+            written = copy_entry_verified(repo, entry, out)
             out.flush()
             os.fsync(out.fileno())
         os.chmod(tmp, entry.mode or 0o644)
@@ -223,4 +254,4 @@ def _restore_file_to_locked(
         except OSError:
             pass
         raise
-    return entry.size
+    return written

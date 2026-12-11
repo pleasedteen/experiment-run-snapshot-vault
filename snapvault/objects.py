@@ -25,7 +25,10 @@ from .util import (
 MANIFEST_NAME = "manifest.json"
 COMMIT_NAME = "commit.json"
 REFS_OK_NAME = "refs.ok"
+REFS_JSON_NAME = "refs.json"
 OBJECTS_DIR = "objects"
+
+DEFAULT_BLOCK_SIZE = 4096
 
 
 # --------------------------------------------------------------------------
@@ -218,9 +221,42 @@ class Entry:
     sha256: str
     size: int
     mode: int
+    # Block-backed logical files (for example an imported raw image).  When
+    # present, sha256 is the digest of the complete logical file while
+    # ``blocks`` lists the content hashes of fixed-size logical blocks.
+    blocks: list[str] | None = None
+    block_size: int | None = None
 
     def to_json(self) -> dict:
-        return {"path": self.path, "sha256": self.sha256, "size": self.size, "mode": self.mode}
+        doc = {
+            "path": self.path,
+            "sha256": self.sha256,
+            "size": self.size,
+            "mode": self.mode,
+        }
+        if self.blocks is not None:
+            doc["blocks"] = list(self.blocks)
+            doc["block_size"] = self.block_size or DEFAULT_BLOCK_SIZE
+        return doc
+
+
+def block_length(total_size: int, block_size: int, index: int, block_count: int) -> int:
+    """Return the exact byte length of logical block *index*."""
+    start = index * block_size
+    end = min(total_size, start + block_size)
+    return max(0, end - start)
+
+
+def iter_entry_content_refs(entry: dict) -> Iterable[tuple[str, int, str]]:
+    """Yield ``(content_sha, size, logical_path)`` referenced by a manifest entry."""
+    blocks = entry.get("blocks")
+    path = entry["path"]
+    if blocks:
+        block_size = int(entry.get("block_size") or DEFAULT_BLOCK_SIZE)
+        for i, sha in enumerate(blocks):
+            yield sha, block_length(int(entry["size"]), block_size, i, len(blocks)), path
+    else:
+        yield entry["sha256"], int(entry["size"]), path
 
 
 def build_manifest(
@@ -229,10 +265,16 @@ def build_manifest(
     message: str,
     entries: Iterable[Entry],
     created_at: str,
+    extra: dict | None = None,
 ) -> tuple[dict, bytes]:
     files = [e.to_json() for e in sorted(entries, key=lambda e: os.fsencode(e.path))]
     total = sum(f["size"] for f in files)
-    blob_count = len({e["sha256"] for e in files})
+    content_shas: set[str] = set()
+    for f in files:
+        if f.get("blocks"):
+            content_shas.update(f["blocks"])
+        else:
+            content_shas.add(f["sha256"])
     manifest = {
         "format": 1,
         "version": vid,
@@ -241,17 +283,31 @@ def build_manifest(
         "message": message,
         "file_count": len(files),
         "total_bytes": total,
-        "blob_count": blob_count,
+        "blob_count": len(content_shas),
         "files": files,
     }
+    if extra:
+        for key, value in extra.items():
+            if key not in ("format", "version", "files", "file_count", "total_bytes", "blob_count"):
+                manifest[key] = value
     return manifest, pretty_json(manifest)
 
 
-def write_version_dir(versions_root: str, manifest: dict, manifest_bytes: bytes) -> str:
+def write_version_dir(
+    versions_root: str,
+    manifest: dict,
+    manifest_bytes: bytes,
+    write_legacy_refs: bool = True,
+    write_compact_refs: bool = True,
+) -> str:
     """Materialize a version directory; commit.json is deliberately last.
 
     The caller must hold the repository lock.  A directory without a valid
     commit.json is never considered a version and can be swept by gc.
+
+    New block-delta imports use one compact ``refs.json`` index and skip the
+    large legacy tree of one ``.ref`` file per 4 KiB block.  Ordinary backups
+    retain the legacy per-blob reference tree for compatibility.
     """
     vid = manifest["version"]
     vdir = os.path.join(versions_root, vid)
@@ -261,18 +317,36 @@ def write_version_dir(versions_root: str, manifest: dict, manifest_bytes: bytes)
 
     grouped: dict[str, dict] = {}
     for f in manifest["files"]:
-        ref = grouped.setdefault(f["sha256"], {"size": f["size"], "paths": []})
-        ref["paths"].append(f["path"])
+        for sha, size, path in iter_entry_content_refs(f):
+            ref = grouped.setdefault(sha, {"size": size, "paths": []})
+            ref["paths"].append(path)
+    for ref in grouped.values():
+        ref["paths"] = sorted(set(ref["paths"]), key=os.fsencode)
+
+    # Compact secondary index.  The manifest remains the authoritative,
+    # digest-pinned source; this file only makes fallback scans cheaper.
+    if write_compact_refs:
+        compact_refs = {
+            "format": 2,
+            "version": vid,
+            "refs": [
+                {"sha256": sha, "size": ref["size"], "paths": ref["paths"]}
+                for sha, ref in sorted(grouped.items())
+            ],
+        }
+        write_atomic(os.path.join(vdir, REFS_JSON_NAME), canonical_json(compact_refs))
+
     objects_dir = os.path.join(vdir, OBJECTS_DIR)
-    os.makedirs(objects_dir, exist_ok=True)
-    for sha, ref in grouped.items():
-        ref_doc = {"sha256": sha, "size": ref["size"], "paths": sorted(ref["paths"], key=os.fsencode)}
-        write_atomic(
-            os.path.join(objects_dir, sha[:2], sha + ".ref"),
-            canonical_json(ref_doc),
-        )
-        fsync_dir(os.path.join(objects_dir, sha[:2]))
-    fsync_dir(objects_dir)
+    if write_legacy_refs:
+        os.makedirs(objects_dir, exist_ok=True)
+        for sha, ref in grouped.items():
+            ref_doc = {"sha256": sha, "size": ref["size"], "paths": ref["paths"]}
+            write_atomic(
+                os.path.join(objects_dir, sha[:2], sha + ".ref"),
+                canonical_json(ref_doc),
+            )
+            fsync_dir(os.path.join(objects_dir, sha[:2]))
+        fsync_dir(objects_dir)
     write_atomic(os.path.join(vdir, REFS_OK_NAME), (manifest_sha + "\n").encode("ascii"))
     test_pause("after-manifest", 0)
 
@@ -289,6 +363,9 @@ def write_version_dir(versions_root: str, manifest: dict, manifest_bytes: bytes)
         "total_bytes": manifest["total_bytes"],
         "blob_count": manifest["blob_count"],
     }
+    for key in ("kind", "import_id", "batch_sequence", "batch_id", "log_sha256"):
+        if key in manifest:
+            commit[key] = manifest[key]
     write_atomic(os.path.join(vdir, COMMIT_NAME), pretty_json(commit))
     test_pause("after-commit", 0)
     fsync_dir(versions_root)
@@ -313,7 +390,20 @@ def load_manifest(vdir: str, manifest_sha: str) -> list[Entry]:
     doc = json.loads(raw)
     entries = []
     for f in doc.get("files", []):
-        entries.append(Entry(f["path"], f["sha256"], int(f["size"]), int(f.get("mode", 0o644))))
+        blocks = f.get("blocks")
+        if blocks is not None:
+            if not isinstance(blocks, list) or not all(isinstance(x, str) and len(x) == 64 for x in blocks):
+                raise CorruptObject(manifest_sha, f"invalid block map in {os.path.basename(vdir)}")
+        entries.append(
+            Entry(
+                f["path"],
+                f["sha256"],
+                int(f["size"]),
+                int(f.get("mode", 0o644)),
+                blocks=list(blocks) if blocks is not None else None,
+                block_size=int(f.get("block_size", DEFAULT_BLOCK_SIZE)) if blocks is not None else None,
+            )
+        )
     return entries
 
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from .objects import (
     COMMIT_NAME,
     OBJECTS_DIR,
+    REFS_JSON_NAME,
     BlobStore,
     load_manifest,
     read_json_file,
@@ -34,6 +35,7 @@ VERSIONS_DIR = "versions"
 TMP_DIR = "tmp"
 LOCKS_DIR = "locks"
 TOMBSTONE_DIR = "tombstones"
+IMPORTS_DIR = "imports"
 TRASH_PREFIX = ".trash-"
 
 
@@ -86,6 +88,7 @@ class Repository:
         self.tmp_root = os.path.join(self.root, TMP_DIR)
         self.locks_root = os.path.join(self.root, LOCKS_DIR)
         self.tombstone_root = os.path.join(self.root, TOMBSTONE_DIR)
+        self.imports_root = os.path.join(self.root, IMPORTS_DIR)
         self.blobs = BlobStore(os.path.join(self.root, "objects"))
         self.index_path = os.path.join(self.root, INDEX_FILE)
         self._locked_index: dict | None = None
@@ -98,6 +101,7 @@ class Repository:
         os.makedirs(repo.tmp_root, exist_ok=True)
         os.makedirs(repo.locks_root, exist_ok=True)
         os.makedirs(repo.tombstone_root, exist_ok=True)
+        os.makedirs(repo.imports_root, exist_ok=True)
         os.makedirs(repo.blobs.root, exist_ok=True)
         fmt = os.path.join(repo.root, FORMAT_FILE)
         if not os.path.exists(fmt):
@@ -210,32 +214,59 @@ class Repository:
             return None
         out: dict[str, set[str]] = {}
         for e in entries:
-            out.setdefault(e.sha256, set()).add(e.path)
+            if e.blocks:
+                for sha in e.blocks:
+                    out.setdefault(sha, set()).add(e.path)
+            else:
+                out.setdefault(e.sha256, set()).add(e.path)
         return out
 
     def _disk_refs(self, version: VersionMeta) -> dict[str, set[str]] | None:
-        """sha -> paths from objects/**/*.ref, or None if stored refs are gone."""
-        objects_dir = os.path.join(version.dir, OBJECTS_DIR)
-        if not os.path.isdir(objects_dir):
-            return None
+        """sha -> paths from refs.json and legacy objects/**/*.ref."""
         out: dict[str, set[str]] = {}
-        found = 0
-        for fan in os.listdir(objects_dir):
-            fan_dir = os.path.join(objects_dir, fan)
-            if len(fan) != 2 or not os.path.isdir(fan_dir):
-                continue
-            for name in os.listdir(fan_dir):
-                if not name.endswith(".ref"):
+
+        compact_path = os.path.join(version.dir, REFS_JSON_NAME)
+        if is_regular_file(compact_path):
+            try:
+                doc = read_json_file(compact_path)
+            except (OSError, ValueError):
+                doc = {}
+            items = doc.get("refs", []) if isinstance(doc, dict) else []
+            if isinstance(items, dict):
+                iter_items = []
+                for sha, info in items.items():
+                    if isinstance(info, dict):
+                        iter_items.append(
+                            {"sha256": sha, "paths": info.get("paths", []), "size": info.get("size")}
+                        )
+                items = iter_items
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    sha = item.get("sha256")
+                    if isinstance(sha, str) and len(sha) == 64:
+                        paths = item.get("paths", [])
+                        if isinstance(paths, list):
+                            out.setdefault(sha, set()).update(p for p in paths if isinstance(p, str))
+
+        objects_dir = os.path.join(version.dir, OBJECTS_DIR)
+        if os.path.isdir(objects_dir):
+            for fan in os.listdir(objects_dir):
+                fan_dir = os.path.join(objects_dir, fan)
+                if len(fan) != 2 or not os.path.isdir(fan_dir):
                     continue
-                try:
-                    doc = read_json_file(os.path.join(fan_dir, name))
-                except (OSError, ValueError):
-                    continue
-                sha = doc.get("sha256")
-                if isinstance(sha, str) and len(sha) == 64:
-                    out.setdefault(sha, set()).update(doc.get("paths", []))
-                    found += 1
-        return out if found else None
+                for name in os.listdir(fan_dir):
+                    if not name.endswith(".ref"):
+                        continue
+                    try:
+                        doc = read_json_file(os.path.join(fan_dir, name))
+                    except (OSError, ValueError):
+                        continue
+                    sha = doc.get("sha256")
+                    if isinstance(sha, str) and len(sha) == 64:
+                        out.setdefault(sha, set()).update(doc.get("paths", []))
+        return out if out else None
 
     def reference_map(self) -> tuple[dict[str, set[str]], list[str]]:
         """All live blob references across committed versions.
