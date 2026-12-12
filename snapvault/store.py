@@ -5,8 +5,10 @@ import os
 import time
 from dataclasses import dataclass
 
+from .delta import is_delta_doc
 from .objects import (
     COMMIT_NAME,
+    MANIFEST_NAME,
     OBJECTS_DIR,
     BlobStore,
     load_manifest,
@@ -15,6 +17,7 @@ from .objects import (
 from .util import (
     FileLock,
     NotFoundError,
+    canonical_json,
     fsync_dir,
     is_regular_file,
     new_id,
@@ -34,7 +37,10 @@ VERSIONS_DIR = "versions"
 TMP_DIR = "tmp"
 LOCKS_DIR = "locks"
 TOMBSTONE_DIR = "tombstones"
+METADATA_DIR = "metadata"
+BASES_DIR = "bases"
 TRASH_PREFIX = ".trash-"
+COMPACT_INDEX_MARKER = "snapvault-compact-index-v1"
 
 
 def current_proc_start() -> int | None:
@@ -86,6 +92,8 @@ class Repository:
         self.tmp_root = os.path.join(self.root, TMP_DIR)
         self.locks_root = os.path.join(self.root, LOCKS_DIR)
         self.tombstone_root = os.path.join(self.root, TOMBSTONE_DIR)
+        self.metadata_root = os.path.join(self.root, METADATA_DIR)
+        self.metadata_bases_root = os.path.join(self.metadata_root, BASES_DIR)
         self.blobs = BlobStore(os.path.join(self.root, "objects"))
         self.index_path = os.path.join(self.root, INDEX_FILE)
         self._locked_index: dict | None = None
@@ -98,6 +106,7 @@ class Repository:
         os.makedirs(repo.tmp_root, exist_ok=True)
         os.makedirs(repo.locks_root, exist_ok=True)
         os.makedirs(repo.tombstone_root, exist_ok=True)
+        os.makedirs(repo.metadata_bases_root, exist_ok=True)
         os.makedirs(repo.blobs.root, exist_ok=True)
         fmt = os.path.join(repo.root, FORMAT_FILE)
         if not os.path.exists(fmt):
@@ -359,8 +368,10 @@ class Repository:
             "rebuildable": True,
             "derived_from": [
                 "versions/*/commit.json",
-                "versions/*/manifest.json (sha256 checked against commit)",
-                "versions/*/objects/**/*.ref",
+                "versions/*/manifest.json (full base or digest-pinned delta)",
+                "metadata/bases/<id>/manifest.json (ancestor preserved after deletion)",
+                "versions/*/objects/**/*.ref (secondary, optional)",
+                "tombstones/*.json",
             ],
             "generation": generation,
             "updated_at": now_iso(),
@@ -384,6 +395,35 @@ class Repository:
         }
         return index, refs_by_version
 
+    def _compact_index_doc(self, index: dict) -> dict:
+        """Persist only scalar index state.
+
+        The full ``refs`` map is reconstructed from pinned manifests/deltas on
+        every read.  Keeping it out of ``index.json`` avoids duplicating the
+        ~200-character sample paths for every version and keeps the retained
+        metadata history within its small budget.
+        """
+        return {
+            "format": index.get("format", 1),
+            "kind": "snapvault-index",
+            "compact": True,
+            "compact_format": COMPACT_INDEX_MARKER,
+            "repo_key": index.get("repo_key", self.repo_key()),
+            "rebuildable": True,
+            "generation": index["generation"],
+            "updated_at": index["updated_at"],
+            "head": index["head"],
+            "versions": index["versions"],
+            "deleted": index["deleted"],
+            "refs_rebuilt_from": [
+                "pinned manifest.json",
+                "delta parent chain and preserved metadata/bases",
+            ],
+        }
+
+    def _write_index(self, index: dict) -> None:
+        write_atomic(self.index_path, canonical_json(self._compact_index_doc(index)))
+
     def rebuild_index(self, force: bool = True, locked: bool = False) -> tuple[dict, bool]:
         """Recompute index.json from on-disk metadata.  Returns (index, changed)."""
         if not locked:
@@ -398,9 +438,11 @@ class Repository:
         index, _ = self._build_index(old_gen + 1)
         changed = True
         if old is not None and not force:
-            changed = _index_equivalent(old, index)
+            changed = not (
+                _index_equivalent(old, index) or _compact_index_equivalent(old, index)
+            )
         if changed:
-            write_atomic(self.index_path, pretty_json(index))
+            self._write_index(index)
         else:
             index["generation"] = old_gen
         return index, changed
@@ -408,15 +450,19 @@ class Repository:
     def load_index(self) -> tuple[dict, bool]:
         """Read index.json; transparently rebuild if missing/corrupt/stale.
 
-        Returns (index, was_rebuilt).
+        Returns the full in-memory index (including reconstructed ``refs``)
+        and whether index.json had to be rebuilt.
         """
         try:
-            index = read_json_file(self.index_path)
-            if not isinstance(index, dict) or index.get("kind") != "snapvault-index":
+            raw = read_json_file(self.index_path)
+            if not isinstance(raw, dict) or raw.get("kind") != "snapvault-index":
                 raise ValueError("wrong index kind")
-            computed, _ = self._build_index(int(index.get("generation", 0)))
-            if _index_equivalent(index, computed, strict_stale=True):
-                return index, False
+            computed, _ = self._build_index(int(raw.get("generation", 0)))
+            if _is_compact_index(raw):
+                if _compact_index_equivalent(raw, computed):
+                    return computed, False
+            elif _index_equivalent(raw, computed, strict_stale=True):
+                return raw, False
         except (OSError, ValueError):
             pass
         index, _ = self.rebuild_index(force=True)
@@ -437,7 +483,10 @@ class Repository:
         except (OSError, ValueError):
             return "corrupt", {}
         computed, _ = self._build_index(int(index.get("generation", 0)))
-        if _index_equivalent(index, computed, strict_stale=True):
+        if _is_compact_index(index):
+            if _compact_index_equivalent(index, computed):
+                return "ok", index
+        elif _index_equivalent(index, computed, strict_stale=True):
             return "ok", index
         old_ids = {v.get("id") for v in index.get("versions", [])}
         new_ids = {v.get("id") for v in computed.get("versions", [])}
@@ -456,7 +505,7 @@ class Repository:
         self._write_index_from_disk()
 
     def update_index_after_delete(self, vid: str, reason: str) -> None:
-        """Called with the repo lock held, after the version dir is gone."""
+        """Called with the repo lock held, after the version metadata changed."""
         self._write_index_from_disk()
 
     def _write_index_from_disk(self) -> dict:
@@ -466,8 +515,75 @@ class Repository:
         except (OSError, ValueError):
             gen = 1
         index, _ = self._build_index(gen)
-        write_atomic(self.index_path, pretty_json(index))
+        self._write_index(index)
         return index
+
+    # -- delta-chain preservation -----------------------------------------
+    def metadata_dir_for_id(self, vid: str) -> str | None:
+        for candidate in (
+            os.path.join(self.versions_root, vid),
+            os.path.join(self.metadata_bases_root, vid),
+        ):
+            if os.path.isdir(candidate) and os.path.isfile(
+                os.path.join(candidate, MANIFEST_NAME)
+            ):
+                return candidate
+        return None
+
+    def chain_references(self, target_vid: str) -> bool:
+        """Return True if a live delta chain transitively depends on *target_vid*.
+
+        The check walks parent pointers in manifest documents.  It is used
+        before deleting a version so an ancestor needed to replay a compact
+        chain is moved to ``metadata/bases`` rather than destroyed.
+        """
+        for version in self.committed_versions():
+            if version.id == target_vid:
+                continue
+            current_id = version.id
+            current_dir = version.dir
+            seen: set[str] = set()
+            while current_id and current_id not in seen:
+                seen.add(current_id)
+                try:
+                    doc = read_json_file(os.path.join(current_dir, MANIFEST_NAME))
+                except (OSError, ValueError):
+                    break
+                if not is_delta_doc(doc):
+                    break
+                parent_id = doc.get("parent_version")
+                if not isinstance(parent_id, str) or not parent_id:
+                    break
+                if parent_id == target_vid:
+                    return True
+                parent_dir = self.metadata_dir_for_id(parent_id)
+                if parent_dir is None:
+                    break
+                current_id, current_dir = parent_id, parent_dir
+        return False
+
+    def preserve_tombstoned_version(self, vid: str) -> bool:
+        """Move a tombstoned version into the preserved metadata-base area.
+
+        Returns True when the directory was preserved because a live delta
+        chain still references it.  Ordinary leaf versions are left for the
+        caller to rename to trash and remove.
+        """
+        vdir = os.path.join(self.versions_root, vid)
+        if not os.path.isdir(vdir) or os.path.islink(vdir):
+            return False
+        if not self.chain_references(vid):
+            return False
+        os.makedirs(self.metadata_bases_root, exist_ok=True)
+        dest = os.path.join(self.metadata_bases_root, vid)
+        if os.path.exists(dest):
+            # A crashed earlier deletion may already have preserved it.
+            return True
+        os.rename(vdir, dest)
+        fsync_dir(self.metadata_bases_root)
+        fsync_dir(self.metadata_root)
+        fsync_dir(self.versions_root)
+        return True
 
     # -- garbage collection ------------------------------------------------
     def gc(self, dry_run: bool = False, force: bool = False) -> dict:
@@ -615,17 +731,21 @@ class Repository:
         removed = 0
         for vid in self._read_tombstones_ids():
             vdir = os.path.join(self.versions_root, vid)
-            if os.path.isdir(vdir) and not os.path.islink(vdir):
-                trash = os.path.join(
-                    self.versions_root, f".trash-{vid}.{new_id()[:6]}"
-                )
-                try:
-                    os.rename(vdir, trash)
-                except OSError:
-                    continue
-                fsync_dir(self.versions_root)
-                rmtree_quiet(trash)
-                removed += 1
+            if not (os.path.isdir(vdir) and not os.path.islink(vdir)):
+                continue
+            if self.preserve_tombstoned_version(vid):
+                # The directory is now an immutable chain base under metadata/.
+                continue
+            trash = os.path.join(
+                self.versions_root, f".trash-{vid}.{new_id()[:6]}"
+            )
+            try:
+                os.rename(vdir, trash)
+            except OSError:
+                continue
+            fsync_dir(self.versions_root)
+            rmtree_quiet(trash)
+            removed += 1
         return removed
 
     def _sweep_incomplete_versions(self) -> int:
@@ -682,3 +802,26 @@ def _index_equivalent(old: dict, new: dict, strict_stale: bool = False) -> bool:
         if a.get("head") != b.get("head"):
             return False
     return a == b
+
+
+def _is_compact_index(doc: object) -> bool:
+    return (
+        isinstance(doc, dict)
+        and doc.get("kind") == "snapvault-index"
+        and doc.get("compact") is True
+    )
+
+
+def _compact_index_equivalent(raw: dict, computed: dict) -> bool:
+    """Compare the scalar state stored by a compact index with rebuilt state."""
+    if not _is_compact_index(raw):
+        return False
+    if raw.get("repo_key") != computed.get("repo_key"):
+        return False
+    if raw.get("head") != computed.get("head"):
+        return False
+    if raw.get("versions") != computed.get("versions"):
+        return False
+    if raw.get("deleted") != computed.get("deleted"):
+        return False
+    return True

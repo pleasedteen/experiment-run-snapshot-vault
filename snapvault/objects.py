@@ -247,11 +247,22 @@ def build_manifest(
     return manifest, pretty_json(manifest)
 
 
-def write_version_dir(versions_root: str, manifest: dict, manifest_bytes: bytes) -> str:
+def write_version_dir(
+    versions_root: str,
+    manifest: dict,
+    manifest_bytes: bytes,
+    ref_entries: Iterable[Entry] | None = None,
+    write_refs: bool = True,
+) -> str:
     """Materialize a version directory; commit.json is deliberately last.
 
     The caller must hold the repository lock.  A directory without a valid
     commit.json is never considered a version and can be swept by gc.
+
+    Full manifests normally get the per-blob ``objects/**/*.ref`` secondary
+    index.  Compact delta manifests are authoritative themselves and do not
+    get a partial ref index (a partial fallback could otherwise look complete
+    to GC).
     """
     vid = manifest["version"]
     vdir = os.path.join(versions_root, vid)
@@ -259,20 +270,33 @@ def write_version_dir(versions_root: str, manifest: dict, manifest_bytes: bytes)
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     write_atomic(os.path.join(vdir, MANIFEST_NAME), manifest_bytes)
 
-    grouped: dict[str, dict] = {}
-    for f in manifest["files"]:
-        ref = grouped.setdefault(f["sha256"], {"size": f["size"], "paths": []})
-        ref["paths"].append(f["path"])
     objects_dir = os.path.join(vdir, OBJECTS_DIR)
     os.makedirs(objects_dir, exist_ok=True)
-    for sha, ref in grouped.items():
-        ref_doc = {"sha256": sha, "size": ref["size"], "paths": sorted(ref["paths"], key=os.fsencode)}
-        write_atomic(
-            os.path.join(objects_dir, sha[:2], sha + ".ref"),
-            canonical_json(ref_doc),
-        )
-        fsync_dir(os.path.join(objects_dir, sha[:2]))
-    fsync_dir(objects_dir)
+    if write_refs:
+        if ref_entries is not None:
+            ref_source = list(ref_entries)
+        else:
+            ref_source = [
+                Entry(
+                    path=f["path"],
+                    sha256=f["sha256"],
+                    size=int(f["size"]),
+                    mode=int(f.get("mode", 0o644)),
+                )
+                for f in manifest.get("files", [])
+            ]
+        grouped: dict[str, dict] = {}
+        for entry in ref_source:
+            ref = grouped.setdefault(entry.sha256, {"size": entry.size, "paths": []})
+            ref["paths"].append(entry.path)
+        for sha, ref in grouped.items():
+            ref_doc = {"sha256": sha, "size": ref["size"], "paths": sorted(ref["paths"], key=os.fsencode)}
+            write_atomic(
+                os.path.join(objects_dir, sha[:2], sha + ".ref"),
+                canonical_json(ref_doc),
+            )
+            fsync_dir(os.path.join(objects_dir, sha[:2]))
+        fsync_dir(objects_dir)
     write_atomic(os.path.join(vdir, REFS_OK_NAME), (manifest_sha + "\n").encode("ascii"))
     test_pause("after-manifest", 0)
 
@@ -289,6 +313,10 @@ def write_version_dir(versions_root: str, manifest: dict, manifest_bytes: bytes)
         "total_bytes": manifest["total_bytes"],
         "blob_count": manifest["blob_count"],
     }
+    if manifest.get("kind") == "snapvault-delta-manifest":
+        commit["metadata_kind"] = "delta"
+        commit["parent_version"] = manifest.get("parent_version")
+        commit["change_count"] = manifest.get("change_count", 0)
     write_atomic(os.path.join(vdir, COMMIT_NAME), pretty_json(commit))
     test_pause("after-commit", 0)
     fsync_dir(versions_root)
@@ -300,7 +328,11 @@ def read_json_file(path: str) -> dict:
         return json.loads(fh.read())
 
 
-def load_manifest(vdir: str, manifest_sha: str) -> list[Entry]:
+def load_manifest(
+    vdir: str,
+    manifest_sha: str,
+    _seen: set[str] | None = None,
+) -> list[Entry]:
     path = os.path.join(vdir, MANIFEST_NAME)
     try:
         with open(path, "rb") as fh:
@@ -311,6 +343,11 @@ def load_manifest(vdir: str, manifest_sha: str) -> list[Entry]:
     if actual != manifest_sha:
         raise CorruptObject(manifest_sha, f"manifest digest mismatch in {os.path.basename(vdir)}")
     doc = json.loads(raw)
+    from .delta import is_delta_doc, resolve_delta
+
+    if is_delta_doc(doc):
+        return resolve_delta(vdir, doc, _seen)
+
     entries = []
     for f in doc.get("files", []):
         entries.append(Entry(f["path"], f["sha256"], int(f["size"]), int(f.get("mode", 0o644))))

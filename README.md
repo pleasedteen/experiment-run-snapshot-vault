@@ -48,17 +48,33 @@ details. `list --deleted` shows tombstones; `gc --dry-run` previews; `gc
 <repo>/
   VERSION                 # format marker
   key                     # random repo id (guards against foreign index files)
-  index.json              # derived: versions, references, tombstones (rebuildable)
+  index.json              # compact derived cache: versions/head/tombstones only;
+                          # the full refs map is reconstructed from metadata
   versions/<id>/
-    manifest.json         # path -> sha256 / size / mode for every file
-    objects/<aa>/<sha>.ref  # reference index derived from the manifest (secondary)
+    manifest.json         # full path -> sha256/size/mode, or a digest-pinned
+                          # delta containing only upserted/deleted paths
+    objects/<aa>/<sha>.ref  # reference index for full manifests (secondary)
     refs.ok               # digest of the manifest the refs were built from
     commit.json           # the commit point; only this makes a version visible
+  metadata/bases/<id>/    # ancestor metadata preserved when a tombstoned version
+                          # is still needed to replay a live delta chain
   objects/<aa>/<sha256>   # global content store, one copy per distinct content
   tombstones/<id>.json    # durable deletion records, independent of index.json
   tmp/backup-<id>.*/      # private staging for an in-progress backup
   locks/repo.lock         # cross-process flock
 ```
+
+The first incremental lineage uses a complete manifest as its base.  Later
+backups compare their fully scanned entries with the immediately preceding
+committed version and, when the update is genuinely small, write a canonical
+JSON delta with `parent_version`, `parent_manifest_sha256`, `changes.upsert`
+and `changes.delete`.  The delta bytes are covered by the commit digest just
+like a full manifest; `show`, `restore`, `verify`, `list --json` and GC
+reconstruct the complete path map by replaying the parent chain.  For the
+representative workload (192 paths with 200-character names, two versions each
+replacing one sample plus one deletion), the two delta manifests, their commit
+records, the tombstone and the compact index total about 4.4 KiB, well below
+16 KiB; the complete base manifest and blob bodies are outside that budget.
 
 ### Why restore is exact
 
@@ -83,10 +99,13 @@ happens outside it.
 
 1. stream each file into private staging, `fsync`, hash;
 2. hard-link the staged file into the global `objects/`;
-3. write `manifest.json`;
-4. write `objects/**/*.ref` + `refs.ok`;
+3. under the lock, choose the preceding version and write either a complete
+   `manifest.json` or a compact delta manifest (the commit digest pins it);
+4. write `objects/**/*.ref` + `refs.ok` for full manifests (deltas rely on the
+   pinned manifest chain);
 5. **write `commit.json`** (the commit point);
-6. rewrite the derived `index.json`.
+6. rewrite the compact derived `index.json`; its full `refs` map is rebuilt
+   from manifests when read.
 
 - Crash before step 5: the version directory has no `commit.json`; `list`
   never shows it and `gc` removes it. **An interrupted backup is either fully
@@ -105,6 +124,13 @@ tombstone exists the deletion is confirmed; `gc` then reclaims blobs that are
 no longer referenced. If the process dies between steps, re-running `delete`
 or `gc` finishes the job idempotently. A deleted version stays deleted even
 if `index.json` is later replaced with an old copy.
+
+If the deleted directory is an ancestor of a still-live delta chain, its
+metadata is moved to `metadata/bases/<id>/` instead of being erased. It is not
+a visible version (the tombstone still governs discovery and `restore`), but
+the retained base/delta chain can still reconstruct later versions and GC can
+compute their complete references. Leaf versions are trashed and removed as
+before.
 
 ### Garbage collection
 
@@ -152,10 +178,17 @@ snapvault: refusing to restore version 3f2a...: required content is damaged
 
 ```
 versions/*/commit.json                     # existence, order, manifest digest
-versions/*/manifest.json                   # path -> blob map (digest-pinned)
+versions/*/manifest.json                   # full path -> blob map, or a delta
+                                           # with parent pointer + changes
+metadata/bases/*/manifest.json             # ancestors preserved after deletion
 versions/*/objects/**/<sha>.ref            # reference index (secondary)
 tombstones/*.json                          # deletions
 ```
+
+Delta manifests are replayed recursively through their parent pointers.  The
+compact `index.json` stores only scalar version/tombstone state; `list`,
+`show`, `restore`, `gc`, `verify` and `info` reconstruct the complete
+reference maps from the pinned metadata.
 
 ### Identifying it
 
@@ -199,10 +232,12 @@ a concurrent `gc` cannot unlink a blob mid-read.
 
 Standard-library `unittest` only; all data is created in temporary
 directories; no network. The fixture is `tests/fixtures/sample_data/` (nested
-directories, duplicate content, an empty file, a Unicode file name). The 25
+directories, duplicate content, an empty file, a Unicode file name). The 29
 tests cover whole-version and single-file restores with byte equality, an
 unchanged source directory, cross-path and cross-version deduplication, real
 space reclamation after delete, index rebuild from missing/corrupt/rolled-back
 copies, deletions surviving index loss, corruption detection with an untouched
-destination, a paused backup with a concurrent `gc`, and recovery after
-backup/delete/gc processes are killed mid-flight.
+destination, a paused backup with a concurrent `gc`, recovery after
+backup/delete/gc processes are killed mid-flight, and the 192-path/200-character
+delta budget, an overlapping delete/delta-backup process, partial-delta
+invisibility and chain-ancestor preservation.

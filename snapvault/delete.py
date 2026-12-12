@@ -29,18 +29,27 @@ def delete_version(repo: Repository, vid: str) -> VersionMeta:
             # A previous delete died after step 1: finish it.
             leftover = os.path.join(repo.versions_root, vid)
             if os.path.isdir(leftover) and not os.path.islink(leftover):
-                trash = os.path.join(
-                    repo.versions_root, f".trash-{vid}.{new_id()[:6]}"
-                )
-                os.rename(leftover, trash)
+                if repo.preserve_tombstoned_version(vid):
+                    pass
+                else:
+                    trash = os.path.join(
+                        repo.versions_root, f".trash-{vid}.{new_id()[:6]}"
+                    )
+                    os.rename(leftover, trash)
             repo.update_index_after_delete(vid, tombstone.get("reason", "deleted"))
             version = None
         else:
-            trash = os.path.join(repo.versions_root, f".trash-{vid}.{new_id()[:6]}")
             repo.write_tombstone(vid, "deleted by user")
             test_pause("after-tombstone", 0)
-            os.rename(version.dir, trash)
-            fsync_dir(repo.versions_root)
+            if repo.preserve_tombstoned_version(vid):
+                # A live delta chain still needs this metadata as its parent.
+                # The version itself is tombstoned and no longer visible; the
+                # preserved directory is only a replay base under metadata/.
+                pass
+            else:
+                trash = os.path.join(repo.versions_root, f".trash-{vid}.{new_id()[:6]}")
+                os.rename(version.dir, trash)
+                fsync_dir(repo.versions_root)
             repo.update_index_after_delete(vid, "deleted by user")
     if trash is not None:
         try:

@@ -19,17 +19,27 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from .delta import build_delta_document, diff_entries, encode_delta
 from .objects import (
     COMMIT_NAME,
     Entry,
     Staging,
     build_manifest,
     hash_into,
+    load_manifest,
     read_json_file,
     write_version_dir,
 )
 from .store import Repository, VersionMeta, current_proc_start
-from .util import VaultError, is_regular_file, new_id, now_iso, test_pause, warn
+from .util import (
+    CorruptObject,
+    VaultError,
+    is_regular_file,
+    new_id,
+    now_iso,
+    test_pause,
+    warn,
+)
 
 
 @dataclass
@@ -105,7 +115,9 @@ def create_version(
             test_pause("after-file", seen)
 
         created_at = now_iso()
-        manifest, mbytes = build_manifest(vid, source_abs, message, entry_objs, created_at)
+        full_manifest, full_bytes = build_manifest(
+            vid, source_abs, message, entry_objs, created_at
+        )
         with repo.lock():
             # A gc that ran while this backup was paused may have removed
             # published-but-unreferenced blobs.  Re-publish every blob from the
@@ -120,7 +132,53 @@ def create_version(
                         f"object {sha} vanished during commit; aborting backup"
                     )
             test_pause("before-commit", 0)
-            vdir = write_version_dir(repo.versions_root, manifest, mbytes)
+
+            manifest: dict = full_manifest
+            mbytes: bytes = full_bytes
+            write_refs = True
+            parent = repo.current()
+            if parent is not None:
+                try:
+                    parent_entries = load_manifest(parent.dir, parent.manifest_sha)
+                    upserts, deletes = diff_entries(parent_entries, entry_objs)
+                    delta_manifest = build_delta_document(
+                        version=vid,
+                        source=source_abs,
+                        message=message,
+                        created_at=created_at,
+                        current_entries=entry_objs,
+                        parent_version=parent.id,
+                        parent_manifest_sha=parent.manifest_sha,
+                        upserts=upserts,
+                        deletes=deletes,
+                    )
+                    delta_bytes = encode_delta(delta_manifest)
+                    changed_count = len(upserts) + len(deletes)
+                    # Use a delta only for an incremental update of the same
+                    # lineage.  A nearly new/entirely different tree is stored
+                    # as one self-contained full manifest even if compact JSON
+                    # would make its operation list slightly shorter.
+                    incremental = changed_count == 0 or (
+                        len(upserts) < len(entry_objs)
+                        and len(deletes) < len(parent_entries)
+                    )
+                    if incremental and len(delta_bytes) < len(full_bytes):
+                        manifest = delta_manifest
+                        mbytes = delta_bytes
+                        write_refs = False
+                except (CorruptObject, OSError, ValueError, KeyError, TypeError) as exc:
+                    warn(
+                        "could not build metadata delta against "
+                        f"{parent.id if parent is not None else 'parent'}; "
+                        f"storing a full manifest: {exc}"
+                    )
+
+            vdir = write_version_dir(
+                repo.versions_root,
+                manifest,
+                mbytes,
+                write_refs=write_refs,
+            )
             commit = read_json_file(os.path.join(vdir, COMMIT_NAME))
             version = VersionMeta(id=vid, dir=vdir, commit=commit)
             refs: dict[str, set[str]] = {}

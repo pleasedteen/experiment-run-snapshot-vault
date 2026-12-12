@@ -237,7 +237,8 @@ def cmd_info(args) -> int:
         "index_rebuildable": True,
         "index_rebuild_sources": [
             "versions/<id>/commit.json",
-            "versions/<id>/manifest.json (sha256 pinned by commit.json)",
+            "versions/<id>/manifest.json (full manifest or digest-pinned delta)",
+            "metadata/bases/<id>/manifest.json (preserved delta ancestor)",
             "versions/<id>/objects/<aa>/<sha256>.ref (secondary)",
             "tombstones/<id>.json",
         ],
